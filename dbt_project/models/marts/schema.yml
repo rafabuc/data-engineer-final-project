@@ -1,0 +1,99 @@
+version: 2
+
+models:
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # rpt_daily_summary
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: rpt_daily_summary
+    description: >
+      Daily aggregated transaction metrics for dashboard consumption.
+      One row per calendar date. Incrementally merged on report_date.
+    columns:
+      - name: report_date
+        description: "Calendar date (primary key for this report)"
+        tests:
+          - unique
+          - not_null
+      - name: total_transactions
+        description: "Total number of transactions on this date"
+        tests:
+          - not_null
+      - name: total_amount_usd
+        description: "Sum of all transaction amounts in USD on this date"
+        tests:
+          - not_null
+      - name: avg_transaction_amount
+        description: "Average transaction amount in USD on this date"
+        tests:
+          - not_null
+      - name: unique_users
+        description: "Count of distinct users with transactions on this date"
+        tests:
+          - not_null
+      - name: unique_merchants
+        description: "Count of distinct merchants with transactions on this date"
+        tests:
+          - not_null
+      - name: anomaly_count
+        description: "Count of transactions flagged as anomalous on this date"
+        tests:
+          - not_null
+      - name: anomaly_rate
+        description: "Fraction of transactions flagged as anomalous (0.0-1.0)"
+        tests:
+          - not_null
+      - name: completed_count
+        description: "Count of transactions with status='completed'"
+        tests:
+          - not_null
+      - name: avg_data_quality_score
+        description: "Average data quality score across all transactions on this date"
+        tests:
+          - not_null
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # rpt_anomalies
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: rpt_anomalies
+    description: >
+      Daily anomaly summary by type and severity.
+      One row per (report_date, anomaly_type, severity). Drives the anomaly
+      investigation dashboard and prioritisation queue.
+    columns:
+      - name: report_date
+        description: "Date anomalies were detected"
+        tests:
+          - not_null
+      - name: anomaly_type
+        description: "Type of anomaly"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['high_amount', 'high_frequency', 'balance_inconsistency', 'zero_negative_amount']
+      - name: severity
+        description: "Severity of anomaly"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['critical', 'high', 'medium', 'low']
+      - name: total_anomalies
+        description: "Total anomaly records for this date/type/severity combination"
+        tests:
+          - not_null
+      - name: unique_users_affected
+        description: "Distinct users with anomalies of this type/severity on this date"
+        tests:
+          - not_null
+      - name: unique_merchants_involved
+        description: "Distinct merchants linked to anomalies of this type/severity on this date"
+        tests:
+          - not_null
+      - name: new_count
+        description: "Count of anomalies with investigation_status='new'"
+        tests:
+          - not_null
+      - name: resolved_count
+        description: "Count of resolved anomalies"
+        tests:
+          - not_null

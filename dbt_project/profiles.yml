@@ -1,0 +1,26 @@
+transaction_pipeline:
+  target: dev
+  outputs:
+    dev:
+      type: bigquery
+      method: service-account
+      project: "{{ env_var('GCP_PROJECT_ID', 'your-project-id') }}"
+      dataset: "{{ env_var('BIGQUERY_ANALYTICS_DATASET', 'analytics_layer') }}"
+      location: "{{ env_var('GCP_REGION', 'US') }}"
+      keyfile: "{{ env_var('GOOGLE_APPLICATION_CREDENTIALS', '/app/service-account-key.json') }}"
+      threads: 4
+      timeout_seconds: 300
+      priority: interactive
+      maximum_bytes_billed: 1000000000  # 1 GB safety limit for dev
+
+    staging:
+      type: bigquery
+      method: service-account
+      project: "{{ env_var('GCP_PROJECT_ID', 'your-project-id') }}"
+      dataset: "{{ env_var('BIGQUERY_ANALYTICS_DATASET', 'analytics_layer') }}"
+      location: "{{ env_var('GCP_REGION', 'US') }}"
+      keyfile: "{{ env_var('GOOGLE_APPLICATION_CREDENTIALS', '/app/service-account-key.json') }}"
+      threads: 8
+      timeout_seconds: 600
+      priority: batch
+      maximum_bytes_billed: 10000000000  # 10 GB for staging

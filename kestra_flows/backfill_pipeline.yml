@@ -1,0 +1,260 @@
+id: backfill_pipeline
+namespace: transaction-pipeline
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Backfill Pipeline – Reprocess Historical Transaction Data  (T123)
+# ──────────────────────────────────────────────────────────────────────────────
+# Iterates over a date range and runs the full processing pipeline for each date.
+# Use when:
+#   - Historical data needs to be reprocessed (bug fix, schema change)
+#   - New detection rules need back-applied
+#   - dbt models need full-refresh for a specific period
+#
+# Usage: trigger manually from Kestra UI with inputs:
+#   start_date: "2026-01-01"
+#   end_date:   "2026-01-31"
+#   full_refresh: false
+
+description: |
+  Backfill pipeline for reprocessing historical transaction data over a
+  configurable date range. Runs each date sequentially to avoid resource contention.
+
+labels:
+  pipeline: backfill
+  layer: orchestration
+
+inputs:
+  - id: start_date
+    type: DATE
+    description: "Start date for backfill (inclusive), format: YYYY-MM-DD"
+    defaults: "{{ now() | dateFormat('yyyy-MM-dd') }}"
+
+  - id: end_date
+    type: DATE
+    description: "End date for backfill (inclusive), format: YYYY-MM-DD"
+    defaults: "{{ now() | dateFormat('yyyy-MM-dd') }}"
+
+  - id: full_refresh
+    type: BOOLEAN
+    description: "Run dbt with --full-refresh flag (use for schema changes)"
+    defaults: false
+
+  - id: skip_validation
+    type: BOOLEAN
+    description: "Skip CSV validation step (use when source files already validated)"
+    defaults: false
+
+variables:
+  gcp_project_id: "{{ envs.GCP_PROJECT_ID }}"
+  gcs_raw_bucket: "{{ envs.GCS_RAW_BUCKET }}"
+  gcs_silver_bucket: "{{ envs.GCS_SILVER_BUCKET }}"
+  spark_master: "spark://spark-master:7077"
+  spark_jars: "/opt/spark/jars/spark-bigquery-with-dependencies_2.12-0.35.1.jar"
+  dbt_profiles_dir: "/app/dbt_project"
+  app_root: "/app"
+  dbt_run_mode: "{{ inputs.full_refresh ? '--full-refresh' : '' }}"
+
+tasks:
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Generate date range to process
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: generate_date_range
+    type: io.kestra.plugin.core.flow.EachSequential
+    description: "Iterate over each date in the backfill range"
+    value: "{{ range(inputs.start_date, inputs.end_date) }}"
+    tasks:
+
+      - id: process_date
+        type: io.kestra.plugin.core.flow.Sequential
+        description: "Process a single date: {{ taskrun.value }}"
+        tasks:
+
+          # ── Optional CSV Validation ─────────────────────────────────────────
+          - id: validate_date
+            type: io.kestra.plugin.scripts.python.Commands
+            description: "Validate CSV files for {{ taskrun.value }}"
+            runIf: "{{ !inputs.skip_validation }}"
+            commands:
+              - >-
+                python3 {{ vars.app_root }}/validation/csv_validator.py
+                --config {{ vars.app_root }}/config/validation_schema.yaml
+                --input-pattern "gs://{{ vars.gcs_raw_bucket }}/transactions/{{ taskrun.value | replace('-', '/') }}/*.csv"
+                --batch-id "backfill_{{ taskrun.value | replace('-', '') }}"
+                --output-dir {{ vars.app_root }}/data/validation/backfill/{{ taskrun.value }}
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              image: "{{ envs.PIPELINE_DOCKER_IMAGE ?? 'python:3.11-slim' }}"
+              networkMode: pipeline-network
+              env:
+                GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+                GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+              volumes:
+                - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+                - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+          # ── Ingestion ───────────────────────────────────────────────────────
+          - id: ingest_date
+            type: io.kestra.plugin.scripts.python.Commands
+            description: "Ingest CSV for {{ taskrun.value }} into PostgreSQL staging"
+            commands:
+              - >-
+                spark-submit
+                --master {{ vars.spark_master }}
+                --jars {{ vars.spark_jars }}
+                {{ vars.app_root }}/spark_jobs/ingestion/csv_to_staging.py
+                --source-file "gs://{{ vars.gcs_raw_bucket }}/transactions/{{ taskrun.value | replace('-', '/') }}/*.csv"
+                --batch-id "backfill_{{ taskrun.value | replace('-', '') }}"
+                --postgres-host postgres
+                --postgres-db pipeline
+                --skip-if-processed
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+              networkMode: pipeline-network
+              env:
+                GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+                GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+                POSTGRES_HOST: postgres
+                POSTGRES_PASSWORD: "{{ envs.POSTGRES_PASSWORD }}"
+              volumes:
+                - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+                - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+          # ── Bronze load ─────────────────────────────────────────────────────
+          - id: load_bronze_date
+            type: io.kestra.plugin.scripts.python.Commands
+            description: "Load staging → BigQuery bronze for {{ taskrun.value }}"
+            commands:
+              - >-
+                spark-submit
+                --master {{ vars.spark_master }}
+                --jars {{ vars.spark_jars }}
+                {{ vars.app_root }}/spark_jobs/ingestion/staging_to_bronze.py
+                --project-id {{ vars.gcp_project_id }}
+                --batch-id "backfill_{{ taskrun.value | replace('-', '') }}"
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+              networkMode: pipeline-network
+              env:
+                GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+                GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+              volumes:
+                - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+                - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+          # ── Data cleaning ───────────────────────────────────────────────────
+          - id: clean_date
+            type: io.kestra.plugin.scripts.python.Commands
+            description: "Clean bronze → silver for {{ taskrun.value }}"
+            commands:
+              - >-
+                spark-submit
+                --master {{ vars.spark_master }}
+                --jars {{ vars.spark_jars }}
+                {{ vars.app_root }}/spark_jobs/processing/data_cleaning.py
+                --project-id {{ vars.gcp_project_id }}
+                --processing-batch-id "backfill_{{ taskrun.value | replace('-', '') }}"
+                --processing-date {{ taskrun.value }}
+                --incremental
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+              networkMode: pipeline-network
+              env:
+                GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+                GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+                GCS_SILVER_BUCKET: "{{ vars.gcs_silver_bucket }}"
+              volumes:
+                - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+                - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+          # ── Anomaly detection ───────────────────────────────────────────────
+          - id: detect_anomalies_date
+            type: io.kestra.plugin.scripts.python.Commands
+            description: "Detect anomalies for {{ taskrun.value }}"
+            commands:
+              - >-
+                spark-submit
+                --master {{ vars.spark_master }}
+                --jars {{ vars.spark_jars }}
+                {{ vars.app_root }}/spark_jobs/processing/anomaly_detection.py
+                --project-id {{ vars.gcp_project_id }}
+                --processing-batch-id "backfill_{{ taskrun.value | replace('-', '') }}"
+                --processing-date {{ taskrun.value }}
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+              networkMode: pipeline-network
+              env:
+                GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+                GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+                GCS_SILVER_BUCKET: "{{ vars.gcs_silver_bucket }}"
+              volumes:
+                - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+                - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # After all dates processed – run dbt once for full period
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: dbt_run_backfill
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run dbt models after backfill ingestion completes"
+    dependsOn:
+      - generate_date_range
+    commands:
+      - >-
+        dbt run
+        --profiles-dir {{ vars.dbt_profiles_dir }}
+        --project-dir {{ vars.dbt_profiles_dir }}
+        {{ vars.dbt_run_mode }}
+        --vars '{"gcp_project_id": "{{ vars.gcp_project_id }}", "incremental_lookback_days": 30}'
+        --select staging core marts
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.DBT_DOCKER_IMAGE ?? 'ghcr.io/dbt-labs/dbt-bigquery:1.7.0' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCP_REGION: "{{ envs.GCP_REGION ?? 'US' }}"
+        BIGQUERY_ANALYTICS_DATASET: analytics_layer
+        BIGQUERY_CLEAN_DATASET: clean_layer
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.dbt_profiles_dir }}:{{ vars.dbt_profiles_dir }}"
+
+  - id: dbt_test_backfill
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run dbt tests after backfill to validate data quality"
+    dependsOn:
+      - dbt_run_backfill
+    commands:
+      - >-
+        dbt test
+        --profiles-dir {{ vars.dbt_profiles_dir }}
+        --project-dir {{ vars.dbt_profiles_dir }}
+        --vars '{"gcp_project_id": "{{ vars.gcp_project_id }}"}'
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.DBT_DOCKER_IMAGE ?? 'ghcr.io/dbt-labs/dbt-bigquery:1.7.0' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCP_REGION: "{{ envs.GCP_REGION ?? 'US' }}"
+        BIGQUERY_ANALYTICS_DATASET: analytics_layer
+        BIGQUERY_CLEAN_DATASET: clean_layer
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.dbt_profiles_dir }}:{{ vars.dbt_profiles_dir }}"
+
+errors:
+  - id: backfill_failure_notification
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      Backfill pipeline FAILED.
+      Date range: {{ inputs.start_date }} to {{ inputs.end_date }}
+      Execution ID: {{ execution.id }}
+      Error: {{ errorLogs() }}

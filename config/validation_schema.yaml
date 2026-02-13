@@ -1,0 +1,234 @@
+# Validation Schema for CSV Transaction Data
+# Used by validation framework to check data quality
+
+schema_version: "1.0.0"
+description: "Financial transaction data validation schema"
+
+# Field Definitions
+fields:
+  transaction_id:
+    type: "string"
+    required: true
+    nullable: false
+    constraints:
+      pattern: "^[A-Za-z0-9_-]+$"
+      min_length: 1
+      max_length: 100
+    description: "Unique transaction identifier"
+
+  user_id:
+    type: "string"
+    required: true
+    nullable: false
+    constraints:
+      pattern: "^[A-Za-z0-9_-]+$"
+      min_length: 1
+      max_length: 100
+    description: "User identifier"
+
+  amount:
+    type: "decimal"
+    required: true
+    nullable: false
+    constraints:
+      minimum: -1000000
+      maximum: 1000000
+      precision: 18
+      scale: 2
+    description: "Transaction amount"
+
+  currency:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      enum: ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "CNY"]
+      length: 3
+    default: "USD"
+    description: "Currency code (ISO 4217)"
+
+  transaction_timestamp:
+    type: "timestamp"
+    required: true
+    nullable: false
+    constraints:
+      format: "yyyy-MM-dd HH:mm:ss"
+      min_date: "2020-01-01 00:00:00"
+      max_date: "2030-12-31 23:59:59"
+    description: "Transaction timestamp"
+
+  merchant_id:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      pattern: "^[A-Za-z0-9_-]+$"
+      max_length: 100
+    description: "Merchant identifier"
+
+  merchant_name:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      max_length: 255
+    description: "Merchant name"
+
+  merchant_category:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      enum:
+        - "retail"
+        - "dining"
+        - "travel"
+        - "entertainment"
+        - "healthcare"
+        - "utilities"
+        - "financial"
+        - "other"
+      max_length: 50
+    description: "Merchant category"
+
+  transaction_type:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      enum:
+        - "purchase"
+        - "refund"
+        - "transfer"
+        - "withdrawal"
+        - "deposit"
+        - "payment"
+      max_length: 50
+    description: "Type of transaction"
+
+  transaction_status:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      enum:
+        - "completed"
+        - "pending"
+        - "failed"
+        - "cancelled"
+      max_length: 50
+    default: "completed"
+    description: "Transaction status"
+
+  country_code:
+    type: "string"
+    required: false
+    nullable: true
+    constraints:
+      pattern: "^[A-Z]{2}$"
+      length: 2
+    description: "Country code (ISO 3166-1 alpha-2)"
+
+  balance_before:
+    type: "decimal"
+    required: false
+    nullable: true
+    constraints:
+      minimum: -1000000000
+      maximum: 1000000000
+      precision: 18
+      scale: 2
+    description: "Account balance before transaction"
+
+  balance_after:
+    type: "decimal"
+    required: false
+    nullable: true
+    constraints:
+      minimum: -1000000000
+      maximum: 1000000000
+      precision: 18
+      scale: 2
+    description: "Account balance after transaction"
+
+# Cross-Field Validation Rules
+cross_field_rules:
+  - name: "balance_consistency"
+    description: "Balance after should equal balance before plus amount"
+    rule: "balance_after == balance_before + amount"
+    severity: "warning"
+    tolerance: 0.01
+
+  - name: "future_timestamp"
+    description: "Transaction timestamp should not be in the future"
+    rule: "transaction_timestamp <= current_timestamp"
+    severity: "error"
+
+  - name: "merchant_required_for_purchase"
+    description: "Merchant ID required when transaction type is purchase"
+    rule: "if transaction_type == 'purchase' then merchant_id is not null"
+    severity: "warning"
+
+# Aggregation Validation Rules
+aggregation_rules:
+  - name: "total_amount_check"
+    description: "Sum of all transaction amounts should be reasonable"
+    rule: "sum(amount) between -10000000 and 10000000"
+    severity: "warning"
+
+  - name: "unique_transaction_ids"
+    description: "All transaction IDs should be unique"
+    rule: "count(distinct transaction_id) == count(*)"
+    severity: "error"
+
+  - name: "null_rate_check"
+    description: "Null rate for optional fields should be below threshold"
+    rule: "null_rate(currency) < 0.2"
+    severity: "warning"
+
+  - name: "date_range_check"
+    description: "Transactions should be within expected date range"
+    rule: "min(transaction_timestamp) >= '2020-01-01' and max(transaction_timestamp) <= current_date + 1"
+    severity: "error"
+
+# Data Quality Metrics
+quality_metrics:
+  completeness:
+    required_fields_present: 1.0  # 100% required
+    optional_fields_present: 0.8  # 80% threshold
+
+  validity:
+    value_in_range: 0.95  # 95% threshold
+    format_valid: 0.99    # 99% threshold
+
+  consistency:
+    cross_field_valid: 0.95  # 95% threshold
+    referential_integrity: 0.99  # 99% threshold
+
+  uniqueness:
+    primary_key_unique: 1.0  # 100% required
+    duplicate_rate: 0.01     # 1% max duplicates
+
+# Error Handling
+error_handling:
+  on_validation_error: "quarantine"  # quarantine, reject, log
+  error_output_path: "/app/data/validation/errors"
+  error_log_format: "json"
+
+  severity_actions:
+    error: "quarantine"
+    warning: "log"
+    info: "log"
+
+# Reporting
+reporting:
+  generate_report: true
+  report_format: "json"
+  report_path: "/app/data/validation/reports"
+
+  include_metrics:
+    - "record_count"
+    - "error_count"
+    - "warning_count"
+    - "field_statistics"
+    - "validation_rules_results"

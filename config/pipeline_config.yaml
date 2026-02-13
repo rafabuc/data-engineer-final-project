@@ -1,0 +1,176 @@
+# Pipeline Configuration for Transaction Processing
+# Global configuration for all pipeline components
+
+# Environment
+environment: "dev"
+version: "1.0.0"
+
+# GCP Configuration
+gcp:
+  project_id: "${GCP_PROJECT_ID}"
+  region: "${GCP_REGION}"
+  service_account: "${GOOGLE_APPLICATION_CREDENTIALS}"
+
+# Data Sources
+data_sources:
+  csv:
+    encoding: "utf-8"
+    delimiter: ","
+    has_header: true
+    date_format: "yyyy-MM-dd HH:mm:ss"
+    null_value: ""
+    quote_char: "\""
+
+  postgres:
+    host: "${POSTGRES_HOST}"
+    port: 5432
+    database: "${POSTGRES_DB}"
+    user: "${POSTGRES_USER}"
+    password: "${POSTGRES_PASSWORD}"
+    schema: "public"
+    staging_table: "raw_transactions_staging"
+    metadata_table: "ingestion_metadata"
+
+# Storage Layers (Medallion Architecture)
+storage:
+  gcs:
+    raw_bucket: "${GCS_RAW_BUCKET}"
+    bronze_bucket: "${GCS_BRONZE_BUCKET}"
+    silver_bucket: "${GCS_SILVER_BUCKET}"
+    gold_bucket: "${GCS_GOLD_BUCKET}"
+
+  bigquery:
+    raw_dataset: "${BIGQUERY_RAW_DATASET}"
+    clean_dataset: "${BIGQUERY_CLEAN_DATASET}"
+    analytics_dataset: "${BIGQUERY_ANALYTICS_DATASET}"
+
+    # Table naming
+    tables:
+      raw:
+        transactions: "raw_transactions"
+      bronze:
+        transactions: "bronze_transactions"
+      silver:
+        clean_transactions: "clean_transactions"
+        detected_anomalies: "detected_anomalies"
+        data_lineage: "data_lineage_metadata"
+      gold:
+        fact_transactions: "fact_transactions"
+        dim_users: "dim_users"
+        dim_merchants: "dim_merchants"
+        dim_date: "dim_date"
+        dim_anomaly_types: "dim_anomaly_types"
+
+# Data Quality Rules
+data_quality:
+  validation_rules:
+    required_fields:
+      - "transaction_id"
+      - "user_id"
+      - "amount"
+      - "transaction_timestamp"
+
+    data_types:
+      transaction_id: "string"
+      user_id: "string"
+      amount: "decimal"
+      currency: "string"
+      transaction_timestamp: "timestamp"
+      merchant_id: "string"
+      merchant_name: "string"
+      merchant_category: "string"
+      transaction_type: "string"
+      transaction_status: "string"
+
+    value_ranges:
+      amount:
+        min: -1000000
+        max: 1000000
+      currency:
+        allowed_values: ["USD", "EUR", "GBP", "JPY", "CAD", "AUD"]
+      transaction_status:
+        allowed_values: ["completed", "pending", "failed", "cancelled"]
+
+  error_handling:
+    max_error_rate: 0.05  # 5% error tolerance
+    log_errors: true
+    quarantine_invalid_records: true
+
+# Anomaly Detection Rules
+anomaly_detection:
+  rules:
+    high_amount:
+      enabled: true
+      threshold: 10000
+      description: "Transaction amount exceeds threshold"
+
+    high_frequency:
+      enabled: true
+      window_hours: 24
+      count_threshold: 10
+      description: "More than 10 transactions in 24 hours"
+
+    balance_inconsistency:
+      enabled: true
+      tolerance_percent: 0.01
+      description: "Balance before + amount != balance after"
+
+    duplicate_transaction:
+      enabled: true
+      window_minutes: 5
+      description: "Duplicate transaction within 5 minutes"
+
+# Processing Configuration
+processing:
+  batch_processing:
+    enabled: true
+    default_batch_size: 10000
+    parallelism: 10
+
+  incremental_processing:
+    enabled: true
+    checkpoint_table: "processing_checkpoints"
+    watermark_column: "transaction_timestamp"
+
+  retry_policy:
+    max_retries: 3
+    retry_delay_seconds: 60
+    backoff_multiplier: 2
+
+# Orchestration
+orchestration:
+  kestra:
+    url: "http://kestra:8080"
+    namespace: "transaction-pipeline"
+
+  schedules:
+    daily_batch:
+      cron: "0 2 * * *"  # 2 AM daily
+      timezone: "UTC"
+
+    hourly_incremental:
+      cron: "0 * * * *"  # Every hour
+      timezone: "UTC"
+
+# Monitoring and Logging
+monitoring:
+  log_level: "${LOG_LEVEL}"
+  log_format: "json"
+
+  metrics:
+    enabled: true
+    namespace: "transaction-pipeline"
+
+  alerts:
+    email_notifications: false
+    slack_notifications: false
+
+# Lineage Tracking
+lineage:
+  enabled: true
+  track_fields:
+    - "source_system"
+    - "source_file"
+    - "load_timestamp"
+    - "processing_timestamp"
+    - "pipeline_version"

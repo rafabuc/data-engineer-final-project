@@ -1,0 +1,21 @@
+# Terraform Variables for Development Environment
+# Copy this file to terraform.tfvars and fill in your values
+
+project_id     = "your-gcp-project-id"
+region         = "us-central1"
+bigquery_location = "US"
+environment    = "dev"
+
+# Service Account Configuration
+service_account_id           = "pipeline-dev"
+service_account_display_name = "Pipeline Development Service Account"
+create_service_account_key   = false  # Set to true for local development
+
+# Storage Configuration
+force_destroy_buckets    = true   # Allow bucket deletion in dev
+raw_data_retention_days  = 90
+
+# BigQuery Datasets
+raw_dataset_id       = "raw_layer"
+clean_dataset_id     = "clean_layer"
+analytics_dataset_id = "analytics_layer"

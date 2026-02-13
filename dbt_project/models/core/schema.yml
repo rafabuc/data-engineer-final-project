@@ -1,0 +1,237 @@
+version: 2
+
+models:
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # dim_date
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: dim_date
+    description: >
+      Pre-populated calendar date dimension covering 2020-01-01 through 2030-12-31.
+      Generated entirely in SQL using a BigQuery date spine. One row per calendar date.
+    columns:
+      - name: date_key
+        description: "Primary key – calendar date in YYYY-MM-DD format"
+        tests:
+          - unique
+          - not_null
+      - name: year
+        description: "Calendar year (e.g. 2026)"
+        tests:
+          - not_null
+      - name: quarter
+        description: "Quarter (1-4)"
+        tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4]
+      - name: month
+        description: "Month number (1-12)"
+        tests:
+          - not_null
+      - name: month_name
+        description: "Full month name (January – December)"
+        tests:
+          - not_null
+      - name: week_of_year
+        description: "ISO week number (1-53)"
+        tests:
+          - not_null
+      - name: day_of_month
+        description: "Day of month (1-31)"
+        tests:
+          - not_null
+      - name: day_of_week
+        description: "ISO day of week (1=Monday … 7=Sunday)"
+        tests:
+          - not_null
+      - name: day_name
+        description: "Full day name (Monday – Sunday)"
+        tests:
+          - not_null
+      - name: is_weekend
+        description: "True if Saturday or Sunday"
+        tests:
+          - not_null
+      - name: is_business_day
+        description: "True if Monday through Friday"
+        tests:
+          - not_null
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # dim_users
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: dim_users
+    description: >
+      User/account dimension aggregated from stg_transactions and stg_anomalies.
+      SCD Type 1 – metrics updated in place. One row per user_id.
+    columns:
+      - name: user_key
+        description: "Surrogate key (equal to user_id for MVP)"
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Natural key from source system"
+        tests:
+          - unique
+          - not_null
+      - name: total_transactions
+        description: "Lifetime count of transactions for this user"
+        tests:
+          - not_null
+      - name: risk_level
+        description: "Derived risk classification based on anomaly count"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['low', 'medium', 'high']
+      - name: is_active
+        description: "True if the user had a transaction in the last 90 days"
+        tests:
+          - not_null
+      - name: last_updated
+        description: "Timestamp of last dimension refresh"
+        tests:
+          - not_null
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # dim_merchants
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: dim_merchants
+    description: >
+      Merchant dimension aggregated from stg_transactions and stg_anomalies.
+      SCD Type 1. One row per merchant_id.
+    columns:
+      - name: merchant_key
+        description: "Surrogate key (equal to merchant_id for MVP)"
+        tests:
+          - unique
+          - not_null
+      - name: merchant_id
+        description: "Natural key from source system"
+        tests:
+          - unique
+          - not_null
+      - name: merchant_name
+        description: "Most recently observed merchant business name"
+        tests:
+          - not_null
+      - name: total_transactions
+        description: "Lifetime count of transactions for this merchant"
+        tests:
+          - not_null
+      - name: is_active
+        description: "True if the merchant had a transaction in the last 90 days"
+        tests:
+          - not_null
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # dim_anomaly_types
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: dim_anomaly_types
+    description: >
+      Static reference table for the four anomaly detection rules implemented
+      in spark_jobs/processing/anomaly_detection.py.
+    columns:
+      - name: anomaly_type_key
+        description: "Primary key – same as anomaly_type code"
+        tests:
+          - unique
+          - not_null
+      - name: anomaly_type
+        description: "Anomaly type code"
+        tests:
+          - unique
+          - not_null
+          - accepted_values:
+              values: ['high_amount', 'high_frequency', 'balance_inconsistency', 'zero_negative_amount']
+      - name: anomaly_category
+        description: "High-level category"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['financial', 'behavioral', 'data_quality']
+      - name: default_severity
+        description: "Default severity for this rule"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['critical', 'high', 'medium', 'low']
+      - name: investigation_priority
+        description: "Priority ranking (1 = highest)"
+        tests:
+          - not_null
+      - name: is_active
+        description: "Whether this rule is currently enabled"
+        tests:
+          - not_null
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # fact_transactions
+  # ──────────────────────────────────────────────────────────────────────────
+  - name: fact_transactions
+    description: >
+      Central fact table for all transaction analysis.
+      One row per transaction_id. Partitioned by date_key, clustered by
+      user_key, merchant_key, is_anomaly.
+    columns:
+      - name: transaction_key
+        description: "Surrogate key (same as transaction_id for MVP)"
+        tests:
+          - unique
+          - not_null
+      - name: transaction_id
+        description: "Natural key from source system"
+        tests:
+          - unique
+          - not_null
+      - name: date_key
+        description: "Foreign key to dim_date"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_date')
+              field: date_key
+      - name: user_key
+        description: "Foreign key to dim_users"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_users')
+              field: user_key
+      - name: merchant_key
+        description: "Foreign key to dim_merchants"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_merchants')
+              field: merchant_key
+      - name: amount_usd
+        description: "Transaction amount in USD"
+        tests:
+          - not_null
+      - name: transaction_type
+        description: "Type of transaction"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['purchase', 'withdrawal', 'deposit', 'transfer', 'refund']
+      - name: transaction_status
+        description: "Status of transaction"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['completed', 'pending', 'failed', 'cancelled']
+      - name: is_anomaly
+        description: "True if this transaction was flagged by any anomaly rule"
+        tests:
+          - not_null
+      - name: anomaly_count
+        description: "Number of distinct anomaly types flagged for this transaction"
+        tests:
+          - not_null
+      - name: data_quality_score
+        description: "Data quality score from silver layer (0.0-1.0)"
+        tests:
+          - not_null

@@ -1,0 +1,69 @@
+# Spark Configuration for Transaction Pipeline
+# Used by Spark jobs for BigQuery and processing settings
+
+spark:
+  app_name: "transaction-pipeline"
+  master: "spark://spark-master:7077"
+
+  # Spark Configuration
+  config:
+    spark.sql.adaptive.enabled: "true"
+    spark.sql.adaptive.coalescePartitions.enabled: "true"
+    spark.sql.shuffle.partitions: "200"
+    spark.default.parallelism: "100"
+
+    # BigQuery Connector Configuration
+    spark.sql.catalog.bigquery: "com.google.cloud.spark.bigquery.v2.Spark32BigQueryTableProvider"
+
+    # Memory Configuration
+    spark.executor.memory: "4g"
+    spark.driver.memory: "2g"
+    spark.executor.cores: "2"
+
+    # Serialization
+    spark.serializer: "org.apache.spark.serializer.KryoSerializer"
+
+    # Logging
+    spark.eventLog.enabled: "true"
+    spark.eventLog.dir: "/app/data/spark-events"
+
+# BigQuery Configuration
+bigquery:
+  project_id: "${GCP_PROJECT_ID}"
+  location: "US"
+
+  # Temporary GCS bucket for BigQuery connector
+  temp_gcs_bucket: "${GCS_RAW_BUCKET}"
+
+  # Write configuration
+  write_method: "direct"  # direct or indirect
+  write_mode: "append"    # append, overwrite, errorifexists
+
+  # Read configuration
+  max_parallelism: "10"
+  read_data_format: "arrow"  # arrow or avro
+
+# Data Quality Thresholds
+data_quality:
+  # Validation rules
+  max_amount: 1000000
+  min_amount: -1000000
+
+  # Anomaly detection thresholds
+  high_amount_threshold: 10000
+  high_frequency_window_hours: 24
+  high_frequency_count: 10
+  balance_tolerance_percent: 0.01
+
+# Processing Configuration
+processing:
+  batch_size: 10000
+  checkpoint_interval: 1000
+  error_threshold_percent: 5.0
+
+# Paths
+paths:
+  raw_data: "/app/data/raw"
+  processed_data: "/app/data/processed"
+  validation_reports: "/app/data/validation"
+  spark_events: "/app/data/spark-events"

@@ -1,0 +1,142 @@
+version: 2
+
+sources:
+  - name: clean_layer
+    description: "Silver layer tables produced by Spark processing jobs"
+    database: "{{ var('gcp_project_id') }}"
+    schema: "{{ var('clean_dataset') }}"
+    tables:
+      - name: clean_transactions
+        description: "Cleaned, deduplicated, and enriched transaction records from Spark data_cleaning.py"
+        columns:
+          - name: transaction_id
+            description: "Unique transaction identifier (deduplicated)"
+            tests:
+              - unique
+              - not_null
+          - name: user_id
+            description: "Account or user identifier"
+            tests:
+              - not_null
+          - name: amount_usd
+            description: "Transaction amount converted to USD"
+            tests:
+              - not_null
+          - name: transaction_date
+            description: "Date of transaction (extracted from timestamp)"
+            tests:
+              - not_null
+          - name: transaction_type
+            description: "Type of transaction"
+            tests:
+              - accepted_values:
+                  values: ['purchase', 'withdrawal', 'deposit', 'transfer', 'refund']
+          - name: transaction_status
+            description: "Status of transaction"
+            tests:
+              - accepted_values:
+                  values: ['completed', 'pending', 'failed', 'cancelled']
+          - name: currency
+            description: "ISO 4217 currency code"
+            tests:
+              - accepted_values:
+                  values: ['USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'MXN']
+
+      - name: detected_anomalies
+        description: "Anomaly records detected by Spark anomaly_detection.py"
+        columns:
+          - name: anomaly_id
+            description: "Unique anomaly record identifier (UUID)"
+            tests:
+              - unique
+              - not_null
+          - name: transaction_id
+            description: "Reference to the transaction flagged as anomalous"
+            tests:
+              - not_null
+          - name: anomaly_type
+            description: "Category of anomaly detected"
+            tests:
+              - not_null
+              - accepted_values:
+                  values: ['high_amount', 'high_frequency', 'balance_inconsistency', 'zero_negative_amount']
+          - name: severity
+            description: "Severity classification"
+            tests:
+              - accepted_values:
+                  values: ['critical', 'high', 'medium', 'low']
+
+models:
+  - name: stg_transactions
+    description: "Staging view over clean_layer.clean_transactions with minor normalizations"
+    columns:
+      - name: transaction_key
+        description: "Surrogate key – same as transaction_id for now"
+        tests:
+          - unique
+          - not_null
+      - name: transaction_id
+        description: "Natural key from source system"
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Account or user identifier"
+        tests:
+          - not_null
+      - name: amount_usd
+        description: "Transaction amount in USD"
+        tests:
+          - not_null
+      - name: transaction_date
+        description: "Date of transaction"
+        tests:
+          - not_null
+      - name: transaction_type
+        description: "Type of transaction"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['purchase', 'withdrawal', 'deposit', 'transfer', 'refund']
+      - name: transaction_status
+        description: "Status of transaction"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['completed', 'pending', 'failed', 'cancelled']
+      - name: currency
+        description: "ISO 4217 currency code"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'MXN']
+
+  - name: stg_anomalies
+    description: "Staging view over clean_layer.detected_anomalies"
+    columns:
+      - name: anomaly_id
+        description: "Unique anomaly identifier"
+        tests:
+          - unique
+          - not_null
+      - name: transaction_id
+        description: "Reference to anomalous transaction"
+        tests:
+          - not_null
+      - name: anomaly_type
+        description: "Type of anomaly"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['high_amount', 'high_frequency', 'balance_inconsistency', 'zero_negative_amount']
+      - name: severity
+        description: "Anomaly severity level"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['critical', 'high', 'medium', 'low']
+      - name: investigation_status
+        description: "Current investigation workflow state"
+        tests:
+          - accepted_values:
+              values: ['new', 'in_progress', 'resolved', 'false_positive']

@@ -1,0 +1,159 @@
+# Docker Compose Configuration for Transaction Pipeline
+# Services: PostgreSQL (staging), Spark (processing), Kestra (orchestration)
+
+version: '3.8'
+
+services:
+  # PostgreSQL - Staging Database
+  postgres:
+    image: postgres:15
+    container_name: pipeline-postgres
+    environment:
+      POSTGRES_USER: pipeline
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline_dev_password}
+      POSTGRES_DB: pipeline
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - pipeline-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipeline"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+
+  # pgAdmin - PostgreSQL Web UI
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pipeline-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./pgadmin/servers.json:/pgadmin4/servers.json:ro
+    networks:
+      - pipeline-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Spark Master - Batch Processing Engine
+  spark-master:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: pipeline-spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_MASTER_PORT=7077
+      - SPARK_MASTER_WEBUI_PORT=8080
+      - GCP_PROJECT_ID=${GCP_PROJECT_ID}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/service-account-key.json
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=pipeline
+      - POSTGRES_USER=pipeline
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-pipeline_dev_password}
+    ports:
+      - "8080:8080"  # Spark UI
+      - "7077:7077"  # Spark Master
+      - "4040:4040"  # Spark Jobs UI
+    volumes:
+      - ../spark_jobs:/app/spark_jobs
+      - ../data:/app/data
+      - ../service-account-key.json:/app/service-account-key.json:ro
+      - ../config:/app/config
+    networks:
+      - pipeline-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+
+  # Spark Worker - Processing Node
+  spark-worker:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: pipeline-spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=4g
+      - SPARK_WORKER_WEBUI_PORT=8081
+      - GCP_PROJECT_ID=${GCP_PROJECT_ID}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/service-account-key.json
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=pipeline
+      - POSTGRES_USER=pipeline
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-pipeline_dev_password}
+    ports:
+      - "8081:8081"  # Spark Worker UI
+    volumes:
+      - ../spark_jobs:/app/spark_jobs
+      - ../data:/app/data
+      - ../service-account-key.json:/app/service-account-key.json:ro
+      - ../config:/app/config
+    networks:
+      - pipeline-network
+    depends_on:
+      - spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+
+  # Kestra - Workflow Orchestration
+  kestra:
+    image: kestra/kestra:latest
+    container_name: pipeline-kestra
+    command: server standalone
+    environment:
+      - KESTRA_CONFIGURATION=classpath:/application.yaml
+      - KESTRA_PLUGINS_PATH=/app/plugins
+      - GCP_PROJECT_ID=${GCP_PROJECT_ID}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/service-account-key.json
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=pipeline
+      - POSTGRES_USER=pipeline
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-pipeline_dev_password}
+    ports:
+      - "8082:8080"  # Kestra UI
+    volumes:
+      - ../kestra_flows:/app/flows
+      - ../data:/app/data
+      - ../service-account-key.json:/app/service-account-key.json:ro
+      - kestra_data:/app/storage
+    networks:
+      - pipeline-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    restart: unless-stopped  # ← Important for not closing
+
+networks:
+  pipeline-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+  kestra_data:
+    driver: local
+  pgadmin_data:
+    driver: local
+

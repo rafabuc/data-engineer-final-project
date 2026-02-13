@@ -1,0 +1,319 @@
+id: daily_batch_pipeline
+namespace: transaction-pipeline
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Daily Batch Pipeline – Financial Transaction Anomaly Detection
+# ──────────────────────────────────────────────────────────────────────────────
+# Orchestrates the full pipeline:
+#   1. CSV validation
+#   2. Ingestion: CSV → PostgreSQL staging
+#   3. Bronze load: staging → BigQuery raw_layer
+#   4. Data cleaning: bronze → silver (clean_layer)
+#   5. Anomaly detection: silver → detected_anomalies
+#   6. dbt transformations: silver + anomalies → analytics_layer
+#   7. dbt tests: data quality validation
+#
+# T113-T122, T127 implementation
+
+description: |
+  End-to-end daily batch processing pipeline for financial transaction data.
+  Ingests CSV files from GCS, validates, cleans, detects anomalies, and
+  builds dimensional models in BigQuery via dbt.
+
+labels:
+  pipeline: transaction-processing
+  layer: orchestration
+  env: "{{ vars.environment }}"
+
+# ── Schedule (T127) ───────────────────────────────────────────────────────────
+triggers:
+  - id: daily_schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 2 * * *"    # Daily at 02:00 UTC
+    timezone: UTC
+
+# ── Workflow-level variables (T122) ──────────────────────────────────────────
+variables:
+  environment: "{{ envs.ENVIRONMENT ?? 'dev' }}"
+  gcp_project_id: "{{ envs.GCP_PROJECT_ID }}"
+  gcs_raw_bucket: "{{ envs.GCS_RAW_BUCKET }}"
+  gcs_silver_bucket: "{{ envs.GCS_SILVER_BUCKET }}"
+  processing_date: "{{ trigger.date ?? now() | dateFormat('yyyy-MM-dd') }}"
+  batch_id: "daily_{{ vars.processing_date | replace('-', '') }}_{{ execution.id | substring(0, 8) }}"
+  source_file_pattern: "gs://{{ vars.gcs_raw_bucket }}/transactions/{{ vars.processing_date | replace('-', '/') }}/*.csv"
+  spark_master: "spark://spark-master:7077"
+  spark_jars: "/opt/spark/jars/spark-bigquery-with-dependencies_2.12-0.35.1.jar"
+  dbt_profiles_dir: "/app/dbt_project"
+  app_root: "/app"
+
+# ── Global retry policy (T121) ────────────────────────────────────────────────
+retry:
+  type: exponential
+  maxAttempt: 3
+  interval: PT1M          # 1 minute initial
+  maxInterval: PT10M      # cap at 10 minutes
+  multiplier: 2.0
+
+tasks:
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 1 – CSV Validation (T114)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: csv_validation
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Validate CSV files in GCS raw bucket against schema rules"
+    namespaceFiles:
+      enabled: true
+    inputFiles:
+      source_file_pattern: "{{ vars.source_file_pattern }}"
+    commands:
+      - >-
+        python3 {{ vars.app_root }}/validation/csv_validator.py
+        --config {{ vars.app_root }}/config/validation_schema.yaml
+        --input-pattern "{{ vars.source_file_pattern }}"
+        --batch-id {{ vars.batch_id }}
+        --output-dir {{ vars.app_root }}/data/validation/results/{{ vars.processing_date }}
+    retry:
+      type: constant
+      maxAttempt: 2
+      interval: PT30S
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.PIPELINE_DOCKER_IMAGE ?? 'python:3.11-slim' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_RAW_BUCKET: "{{ vars.gcs_raw_bucket }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 2 – CSV → PostgreSQL Staging (T115)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: csv_to_staging
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Load validated CSV files into PostgreSQL staging table"
+    dependsOn:
+      - csv_validation
+    commands:
+      - >-
+        spark-submit
+        --master {{ vars.spark_master }}
+        --jars {{ vars.spark_jars }}
+        --conf spark.executor.memory=2g
+        --conf spark.driver.memory=1g
+        {{ vars.app_root }}/spark_jobs/ingestion/csv_to_staging.py
+        --source-file "{{ vars.source_file_pattern }}"
+        --batch-id {{ vars.batch_id }}
+        --postgres-host postgres
+        --postgres-db pipeline
+    retry:
+      type: exponential
+      maxAttempt: 3
+      interval: PT1M
+      maxInterval: PT5M
+      multiplier: 2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_RAW_BUCKET: "{{ vars.gcs_raw_bucket }}"
+        POSTGRES_HOST: postgres
+        POSTGRES_DB: pipeline
+        POSTGRES_USER: pipeline
+        POSTGRES_PASSWORD: "{{ envs.POSTGRES_PASSWORD }}"
+        SPARK_MASTER: "{{ vars.spark_master }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 3 – Staging → BigQuery Bronze (T116)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: staging_to_bronze
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Load staging data into BigQuery raw_layer (bronze)"
+    dependsOn:
+      - csv_to_staging
+    commands:
+      - >-
+        spark-submit
+        --master {{ vars.spark_master }}
+        --jars {{ vars.spark_jars }}
+        {{ vars.app_root }}/spark_jobs/ingestion/staging_to_bronze.py
+        --project-id {{ vars.gcp_project_id }}
+        --batch-id {{ vars.batch_id }}
+        --postgres-host postgres
+    retry:
+      type: exponential
+      maxAttempt: 3
+      interval: PT1M
+      maxInterval: PT10M
+      multiplier: 2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_RAW_BUCKET: "{{ vars.gcs_raw_bucket }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 4 – Data Cleaning: Bronze → Silver (T117)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: data_cleaning
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Clean and enrich bronze layer data, write to silver layer"
+    dependsOn:
+      - staging_to_bronze
+    commands:
+      - >-
+        spark-submit
+        --master {{ vars.spark_master }}
+        --jars {{ vars.spark_jars }}
+        {{ vars.app_root }}/spark_jobs/processing/data_cleaning.py
+        --project-id {{ vars.gcp_project_id }}
+        --processing-batch-id {{ vars.batch_id }}
+        --processing-date {{ vars.processing_date }}
+        --incremental
+    retry:
+      type: exponential
+      maxAttempt: 3
+      interval: PT2M
+      maxInterval: PT15M
+      multiplier: 2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_RAW_BUCKET: "{{ vars.gcs_raw_bucket }}"
+        GCS_SILVER_BUCKET: "{{ vars.gcs_silver_bucket }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 5 – Anomaly Detection (T118)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: anomaly_detection
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Detect anomalies in silver layer transactions"
+    dependsOn:
+      - data_cleaning
+    commands:
+      - >-
+        spark-submit
+        --master {{ vars.spark_master }}
+        --jars {{ vars.spark_jars }}
+        {{ vars.app_root }}/spark_jobs/processing/anomaly_detection.py
+        --project-id {{ vars.gcp_project_id }}
+        --processing-batch-id {{ vars.batch_id }}
+        --processing-date {{ vars.processing_date }}
+    retry:
+      type: exponential
+      maxAttempt: 3
+      interval: PT2M
+      maxInterval: PT15M
+      multiplier: 2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_SILVER_BUCKET: "{{ vars.gcs_silver_bucket }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 6 – dbt Transformations (T119)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: dbt_run
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run dbt models to build analytics_layer (staging → core → marts)"
+    dependsOn:
+      - anomaly_detection
+    commands:
+      - >-
+        dbt run
+        --profiles-dir {{ vars.dbt_profiles_dir }}
+        --project-dir {{ vars.dbt_profiles_dir }}
+        --vars '{"gcp_project_id": "{{ vars.gcp_project_id }}", "incremental_lookback_days": 3}'
+        --select staging core marts
+    retry:
+      type: exponential
+      maxAttempt: 2
+      interval: PT2M
+      maxInterval: PT10M
+      multiplier: 2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.DBT_DOCKER_IMAGE ?? 'ghcr.io/dbt-labs/dbt-bigquery:1.7.0' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCP_REGION: "{{ envs.GCP_REGION ?? 'US' }}"
+        BIGQUERY_ANALYTICS_DATASET: analytics_layer
+        BIGQUERY_CLEAN_DATASET: clean_layer
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.dbt_profiles_dir }}:{{ vars.dbt_profiles_dir }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 7 – dbt Tests (T120)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: dbt_test
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run dbt tests to validate data quality across all layers"
+    dependsOn:
+      - dbt_run
+    commands:
+      - >-
+        dbt test
+        --profiles-dir {{ vars.dbt_profiles_dir }}
+        --project-dir {{ vars.dbt_profiles_dir }}
+        --vars '{"gcp_project_id": "{{ vars.gcp_project_id }}"}'
+        --select staging core marts
+    # dbt test failures halt the pipeline (no retry – bad data should not proceed)
+    retry:
+      type: constant
+      maxAttempt: 1
+      interval: PT30S
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.DBT_DOCKER_IMAGE ?? 'ghcr.io/dbt-labs/dbt-bigquery:1.7.0' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCP_REGION: "{{ envs.GCP_REGION ?? 'US' }}"
+        BIGQUERY_ANALYTICS_DATASET: analytics_layer
+        BIGQUERY_CLEAN_DATASET: clean_layer
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.dbt_profiles_dir }}:{{ vars.dbt_profiles_dir }}"
+
+# ── Error notification (T121) ─────────────────────────────────────────────────
+errors:
+  - id: failure_notification
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      Pipeline FAILED for batch {{ vars.batch_id }} (date: {{ vars.processing_date }}).
+      Failed task: {{ task.id }}
+      Execution ID: {{ execution.id }}
+      Error: {{ errorLogs() }}

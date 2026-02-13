@@ -1,0 +1,158 @@
+id: validation_only
+namespace: transaction-pipeline
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Validation Only Pipeline  (T124)
+# ──────────────────────────────────────────────────────────────────────────────
+# Runs data quality checks without executing the full pipeline.
+# Use for:
+#   - Pre-flight checks before a manual ingestion run
+#   - Verifying data quality after an external data delivery
+#   - On-demand quality reporting for operations team
+#   - Debugging data quality issues without re-processing
+
+description: |
+  Data quality validation pipeline. Validates CSV source files against schema
+  rules and runs dbt tests on existing BigQuery data without modifying any tables.
+
+labels:
+  pipeline: validation
+  layer: quality
+
+inputs:
+  - id: target_date
+    type: DATE
+    description: "Date to validate (defaults to today)"
+    defaults: "{{ now() | dateFormat('yyyy-MM-dd') }}"
+
+  - id: validate_source_csv
+    type: BOOLEAN
+    description: "Validate CSV source files in GCS raw bucket"
+    defaults: true
+
+  - id: validate_bigquery
+    type: BOOLEAN
+    description: "Run dbt tests against existing BigQuery tables"
+    defaults: true
+
+  - id: validate_silver
+    type: BOOLEAN
+    description: "Run Spark-based data quality checks on silver layer"
+    defaults: false
+
+variables:
+  gcp_project_id: "{{ envs.GCP_PROJECT_ID }}"
+  gcs_raw_bucket: "{{ envs.GCS_RAW_BUCKET }}"
+  dbt_profiles_dir: "/app/dbt_project"
+  app_root: "/app"
+  batch_id: "validate_{{ inputs.target_date | replace('-', '') }}_{{ execution.id | substring(0, 8) }}"
+
+tasks:
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # CSV Source Validation
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: validate_csv_files
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Validate CSV source files in GCS raw bucket for {{ inputs.target_date }}"
+    runIf: "{{ inputs.validate_source_csv }}"
+    commands:
+      - >-
+        python3 {{ vars.app_root }}/validation/csv_validator.py
+        --config {{ vars.app_root }}/config/validation_schema.yaml
+        --input-pattern "gs://{{ vars.gcs_raw_bucket }}/transactions/{{ inputs.target_date | replace('-', '/') }}/*.csv"
+        --batch-id {{ vars.batch_id }}
+        --output-dir {{ vars.app_root }}/data/validation/reports/{{ inputs.target_date }}
+        --report-only
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.PIPELINE_DOCKER_IMAGE ?? 'python:3.11-slim' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCS_RAW_BUCKET: "{{ vars.gcs_raw_bucket }}"
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Silver Layer Quality Check (optional)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: validate_silver_layer
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run Spark data quality checks on silver layer for {{ inputs.target_date }}"
+    runIf: "{{ inputs.validate_silver }}"
+    commands:
+      - >-
+        spark-submit
+        --master spark://spark-master:7077
+        --jars /opt/spark/jars/spark-bigquery-with-dependencies_2.12-0.35.1.jar
+        {{ vars.app_root }}/spark_jobs/utils/validation.py
+        --project-id {{ vars.gcp_project_id }}
+        --table "clean_layer.clean_transactions"
+        --date-filter {{ inputs.target_date }}
+        --report-output {{ vars.app_root }}/data/validation/silver/{{ inputs.target_date }}
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.SPARK_DOCKER_IMAGE ?? 'pipeline-spark:latest' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.app_root }}:{{ vars.app_root }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # dbt Tests (read-only, no model builds)
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: dbt_tests
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Run all dbt tests against existing BigQuery tables"
+    runIf: "{{ inputs.validate_bigquery }}"
+    commands:
+      - >-
+        dbt test
+        --profiles-dir {{ vars.dbt_profiles_dir }}
+        --project-dir {{ vars.dbt_profiles_dir }}
+        --vars '{"gcp_project_id": "{{ vars.gcp_project_id }}"}'
+        --select staging core marts
+        2>&1 | tee /tmp/dbt_test_output.txt
+      - echo "dbt test exit code: $?"
+      - cat /tmp/dbt_test_output.txt | grep -E "PASS|FAIL|ERROR|Warning" || true
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: "{{ envs.DBT_DOCKER_IMAGE ?? 'ghcr.io/dbt-labs/dbt-bigquery:1.7.0' }}"
+      networkMode: pipeline-network
+      env:
+        GCP_PROJECT_ID: "{{ vars.gcp_project_id }}"
+        GOOGLE_APPLICATION_CREDENTIALS: /app/service-account-key.json
+        GCP_REGION: "{{ envs.GCP_REGION ?? 'US' }}"
+        BIGQUERY_ANALYTICS_DATASET: analytics_layer
+        BIGQUERY_CLEAN_DATASET: clean_layer
+      volumes:
+        - "{{ envs.SERVICE_ACCOUNT_KEY_PATH ?? '/srv/pipeline/service-account-key.json' }}:/app/service-account-key.json:ro"
+        - "{{ vars.dbt_profiles_dir }}:{{ vars.dbt_profiles_dir }}"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Summary Log
+  # ════════════════════════════════════════════════════════════════════════════
+  - id: validation_summary
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      Validation completed for date: {{ inputs.target_date }}
+      Batch ID: {{ vars.batch_id }}
+      CSV validation: {{ inputs.validate_source_csv ? 'ran' : 'skipped' }}
+      Silver validation: {{ inputs.validate_silver ? 'ran' : 'skipped' }}
+      BigQuery (dbt) tests: {{ inputs.validate_bigquery ? 'ran' : 'skipped' }}
+      Execution ID: {{ execution.id }}
+
+errors:
+  - id: validation_failure_log
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: |
+      Validation pipeline FAILED for date {{ inputs.target_date }}.
+      Execution ID: {{ execution.id }}
+      Error: {{ errorLogs() }}

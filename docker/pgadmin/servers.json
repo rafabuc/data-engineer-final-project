@@ -1,0 +1,14 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Pipeline PostgreSQL",
+      "Group": "Development",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "pipeline",
+      "Username": "pipeline",
+      "SSLMode": "prefer",
+      "Comment": "Transaction Pipeline Development Database"
+    }
+  }
+}

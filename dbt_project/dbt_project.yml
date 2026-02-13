@@ -1,0 +1,81 @@
+name: 'transaction_pipeline'
+version: '1.0.0'
+config-version: 2
+
+# Profile used to connect to BigQuery (see profiles.yml)
+profile: 'transaction_pipeline'
+
+# Paths
+# SQL transformations
+model-paths: ["models"]
+# Queries ad-hoc
+analysis-paths: ["analyses"] 
+# Data quality tests
+test-paths: ["tests"]
+# CSV reference data
+seed-paths: ["seeds"]
+# Reusable SQL functions
+macro-paths: ["macros"]
+# SCD Type 2 tracking
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# Global variables (override per environment with --vars)
+vars:
+  gcp_project_id: "{{ env_var('GCP_PROJECT_ID', 'your-project-id') }}"
+  raw_dataset: "{{ env_var('BIGQUERY_RAW_DATASET', 'raw_layer') }}"
+  clean_dataset: "{{ env_var('BIGQUERY_CLEAN_DATASET', 'clean_layer') }}"
+  analytics_dataset: "{{ env_var('BIGQUERY_ANALYTICS_DATASET', 'analytics_layer') }}"
+  # Lookback window for incremental models (days)
+  incremental_lookback_days: 3
+
+# Model configurations
+models:
+  transaction_pipeline:
+    # Staging layer: views over silver layer tables
+    staging:
+      +materialized: view
+      +schema: analytics_layer
+      +tags: ["staging"]
+
+    # Core layer: dimensional model tables
+    core:
+      +materialized: table
+      +schema: analytics_layer
+      +tags: ["core"]
+      dim_date:
+        +materialized: table
+      dim_users:
+        +materialized: incremental
+        +unique_key: user_id
+        +incremental_strategy: merge
+      dim_merchants:
+        +materialized: incremental
+        +unique_key: merchant_id
+        +incremental_strategy: merge
+      dim_anomaly_types:
+        +materialized: table
+      fact_transactions:
+        +materialized: incremental
+        +unique_key: transaction_id
+        +incremental_strategy: merge
+        +partition_by:
+          field: date_key
+          data_type: date
+          granularity: day
+        +cluster_by: ["user_key", "merchant_key", "is_anomaly"]
+
+    # Marts layer: aggregated reports
+    marts:
+      +materialized: incremental
+      +schema: analytics_layer
+      +tags: ["marts"]
+      rpt_daily_summary:
+        +unique_key: report_date
+        +incremental_strategy: merge
+      rpt_anomalies:
+        +unique_key: ['report_date', 'anomaly_type', 'severity']
+        +incremental_strategy: merge
