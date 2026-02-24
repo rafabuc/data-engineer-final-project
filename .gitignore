@@ -98,3 +98,4 @@ IMPLEMENTATION_STATUS.md
 CHANGELOG.md
 CLAUDE.md
 specs/**
+dbt_project/.env

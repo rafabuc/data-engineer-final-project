@@ -24,7 +24,7 @@ with transactions as (
         max(transaction_date)                       as last_transaction_date,
         count(*)                                    as total_transactions,
         sum(amount_usd)                             as total_amount_usd,
-        max(date_diff(current_date(), max(transaction_date) over (partition by user_id), day)) as days_since_last_txn
+        date_diff(current_date(), max(transaction_date), day) as days_since_last_txn
     from {{ ref('stg_transactions') }}
 
     {% if is_incremental() %}

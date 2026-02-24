@@ -215,6 +215,10 @@ analytics_layer (BigQuery dataset)
 - Environment variables set (see [Configuration](#configuration))
 - `profiles.yml` in `~/.dbt/` or in the project root
 
+Auxiliar commands to run  with env files
+- export $(cat .env | xargs) && dbt run
+- export $(grep -v '^#' .env | grep -v '^$' | xargs) && dbt run
+
 ### Full run (all layers in dependency order)
 
 ```bash

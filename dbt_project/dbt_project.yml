@@ -25,11 +25,15 @@ clean-targets:
 
 # Global variables (override per environment with --vars)
 vars:
-  gcp_project_id: "{{ env_var('GCP_PROJECT_ID', 'your-project-id') }}"
-  raw_dataset: "{{ env_var('BIGQUERY_RAW_DATASET', 'raw_layer') }}"
-  clean_dataset: "{{ env_var('BIGQUERY_CLEAN_DATASET', 'clean_layer') }}"
-  analytics_dataset: "{{ env_var('BIGQUERY_ANALYTICS_DATASET', 'analytics_layer') }}"
+  #gcp_project_id: "{{ env_var('GCP_PROJECT_ID', 'your-project-id') }}"
+  #raw_dataset: "{{ env_var('BIGQUERY_RAW_DATASET', 'raw_layer') }}"
+  #clean_dataset: "{{ env_var('BIGQUERY_CLEAN_DATASET', 'clean_layer') }}"
+  #analytics_dataset: "{{ env_var('BIGQUERY_ANALYTICS_DATASET', 'analytics_layer') }}"
   # Lookback window for incremental models (days)
+  gcp_project_id: "data-engineer-project-487120"
+  raw_dataset: "raw_layer"
+  clean_dataset: "clean_layer"
+  analytics_dataset: "analytics_layer"
   incremental_lookback_days: 3
 
 # Model configurations
@@ -38,13 +42,13 @@ models:
     # Staging layer: views over silver layer tables
     staging:
       +materialized: view
-      +schema: analytics_layer
+      #+schema: analytics_layer
       +tags: ["staging"]
 
     # Core layer: dimensional model tables
     core:
       +materialized: table
-      +schema: analytics_layer
+      #+schema: analytics_layer
       +tags: ["core"]
       dim_date:
         +materialized: table
@@ -71,7 +75,7 @@ models:
     # Marts layer: aggregated reports
     marts:
       +materialized: incremental
-      +schema: analytics_layer
+      #+schema: analytics_layer
       +tags: ["marts"]
       rpt_daily_summary:
         +unique_key: report_date
